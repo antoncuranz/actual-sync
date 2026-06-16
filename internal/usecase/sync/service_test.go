@@ -18,6 +18,7 @@ import (
 type stubRepo struct {
 	accounts       []domain.Account
 	categories     []domain.Category
+	payeesByBudget map[string][]domain.Payee
 	sourceByBudget map[string][]domain.Transaction
 	targetByBudget map[string][]domain.Transaction
 	created        []domain.Transaction
@@ -32,6 +33,10 @@ func (s *stubRepo) ListAccounts(context.Context, domain.Budget) ([]domain.Accoun
 
 func (s *stubRepo) ListCategories(context.Context, domain.Budget) ([]domain.Category, error) {
 	return s.categories, nil
+}
+
+func (s *stubRepo) ListPayees(_ context.Context, budget domain.Budget) ([]domain.Payee, error) {
+	return s.payeesByBudget[budget.SyncID], nil
 }
 
 func (s *stubRepo) ListTransactions(_ context.Context, budget domain.Budget, accountID, _, _ string) ([]domain.Transaction, error) {
@@ -88,20 +93,26 @@ func TestDiffTransactions(t *testing.T) {
 }
 
 func TestTransformTransactionDropsCategory(t *testing.T) {
-	source := domain.Transaction{ID: "tx1", AccountID: "source", CategoryID: "cat", Date: "2026-06-01", Amount: 25, ImportedPayee: "Coffee", Cleared: true}
-	result := transformTransaction(source, "target")
+	source := domain.Transaction{ID: "tx1", AccountID: "source", CategoryID: "cat", Date: "2026-06-01", Amount: 25, PayeeID: "source-payee", ImportedPayee: "Coffee", Cleared: true}
+	result := transformTransaction(source, "target", "Coffee Shop")
 	if result.CategoryID != "" {
 		t.Fatalf("expected empty category, got %q", result.CategoryID)
 	}
 	if result.AccountID != "target" {
 		t.Fatalf("expected target account, got %q", result.AccountID)
 	}
+	if result.PayeeID != "" {
+		t.Fatalf("expected empty payee id, got %q", result.PayeeID)
+	}
+	if result.PayeeName != "Coffee Shop" {
+		t.Fatalf("expected payee name, got %q", result.PayeeName)
+	}
 }
 
 func TestTransformTransactionUsesParentNotesForChild(t *testing.T) {
 	parent := domain.Transaction{ID: "parent", Notes: "parent-notes"}
 	child := domain.Transaction{ID: "child", AccountID: "source", CategoryID: "cat", Date: "2026-06-01", Amount: 25, Notes: "child-notes", Parent: &parent}
-	result := transformTransaction(child, "target")
+	result := transformTransaction(child, "target", "")
 	if result.Notes != "parent-notes" {
 		t.Fatalf("expected parent notes, got %q", result.Notes)
 	}
@@ -109,7 +120,7 @@ func TestTransformTransactionUsesParentNotesForChild(t *testing.T) {
 
 func TestTransformTransactionUsesOwnNotesForParent(t *testing.T) {
 	transaction := domain.Transaction{ID: "tx1", AccountID: "source", CategoryID: "cat", Date: "2026-06-01", Amount: 25, Notes: "own-notes"}
-	result := transformTransaction(transaction, "target")
+	result := transformTransaction(transaction, "target", "")
 	if result.Notes != "own-notes" {
 		t.Fatalf("expected own notes, got %q", result.Notes)
 	}
@@ -162,6 +173,54 @@ func TestServiceSyncAllCreateUpdateDelete(t *testing.T) {
 	}
 	if len(repo.created) != 1 || repo.created[0].CategoryID != "" {
 		t.Fatalf("expected category-less create, got %+v", repo.created)
+	}
+}
+
+func TestServiceSyncAllResolvesPayeeNameForCreates(t *testing.T) {
+	now := time.Now().UTC().Format("2006-01-02")
+	repo := &stubRepo{
+		accounts:       []domain.Account{{ID: "source-account"}, {ID: "target-account"}},
+		categories:     []domain.Category{{ID: "source-category"}},
+		payeesByBudget: map[string][]domain.Payee{"source-budget": []domain.Payee{{ID: "source-payee", Name: "Coffee Shop"}}},
+		sourceByBudget: map[string][]domain.Transaction{
+			"source-budget": {{ID: "create", AccountID: "source-account", CategoryID: "source-category", Date: now, Amount: 10, PayeeID: "source-payee"}},
+		},
+		targetByBudget: map[string][]domain.Transaction{"target-budget": {}},
+	}
+	service := NewService(repo, Config{LookbackDays: 30, Rules: []RuleConfig{{SourceBudgetSyncID: "source-budget", SourceCategoryID: "source-category", TargetBudgetSyncID: "target-budget", TargetAccountID: "target-account"}}, Log: zerolog.Nop()})
+	result, err := service.SyncAll(context.Background())
+	if err != nil {
+		t.Fatalf("expected success, got error %v", err)
+	}
+	if result.Created != 1 || len(repo.created) != 1 {
+		t.Fatalf("unexpected result: %+v created=%+v", result, repo.created)
+	}
+	if repo.created[0].PayeeName != "Coffee Shop" || repo.created[0].PayeeID != "" {
+		t.Fatalf("expected resolved payee_name only, got %+v", repo.created[0])
+	}
+}
+
+func TestServiceSyncAllOmitsPayeeWhenSourcePayeeIsUnresolved(t *testing.T) {
+	now := time.Now().UTC().Format("2006-01-02")
+	repo := &stubRepo{
+		accounts:       []domain.Account{{ID: "source-account"}, {ID: "target-account"}},
+		categories:     []domain.Category{{ID: "source-category"}},
+		payeesByBudget: map[string][]domain.Payee{"source-budget": []domain.Payee{{ID: "other-payee", Name: "Other"}}},
+		sourceByBudget: map[string][]domain.Transaction{
+			"source-budget": {{ID: "create", AccountID: "source-account", CategoryID: "source-category", Date: now, Amount: 10, PayeeID: "missing-payee"}},
+		},
+		targetByBudget: map[string][]domain.Transaction{"target-budget": {}},
+	}
+	service := NewService(repo, Config{LookbackDays: 30, Rules: []RuleConfig{{SourceBudgetSyncID: "source-budget", SourceCategoryID: "source-category", TargetBudgetSyncID: "target-budget", TargetAccountID: "target-account"}}, Log: zerolog.Nop()})
+	result, err := service.SyncAll(context.Background())
+	if err != nil {
+		t.Fatalf("expected success, got error %v", err)
+	}
+	if result.Created != 1 || len(repo.created) != 1 {
+		t.Fatalf("unexpected result: %+v created=%+v", result, repo.created)
+	}
+	if repo.created[0].PayeeName != "" || repo.created[0].PayeeID != "" {
+		t.Fatalf("expected no payee fields, got %+v", repo.created[0])
 	}
 }
 
@@ -282,6 +341,18 @@ func TestPatchInsteadOfDeleteCreate(t *testing.T) {
 	}
 }
 
+func TestDiffTransactionsPreservesActualPayeeIDForUpdates(t *testing.T) {
+	desired := []domain.Transaction{{ID: "same", AccountID: "target", Date: "2026-06-01", Amount: 99, PayeeID: "", PayeeName: "Coffee Shop"}}
+	actual := []domain.Transaction{{ID: "same", AccountID: "target", Date: "2026-06-01", Amount: 10, PayeeID: "target-payee"}}
+	result := diffTransactions(desired, actual)
+	if len(result.ToUpdate) != 1 {
+		t.Fatalf("unexpected diff: %+v", result)
+	}
+	if result.ToUpdate[0].PayeeID != "target-payee" {
+		t.Fatalf("expected update to preserve actual payee id, got %+v", result.ToUpdate[0])
+	}
+}
+
 func TestDeleteLimitedToTargetAccountWindow(t *testing.T) {
 	now := time.Now().UTC().Format("2006-01-02")
 	repo := &stubRepo{
@@ -336,6 +407,24 @@ func TestActualHTTPClientSendsEncryptionPassword(t *testing.T) {
 	_, err := client.ListTransactions(context.Background(), domain.Budget{SyncID: "budget", Password: "secret"}, "account", "2026-01-01", "2026-01-31")
 	if err != nil {
 		t.Fatalf("list transactions: %v", err)
+	}
+	if gotPassword != "secret" {
+		t.Fatalf("expected encryption password header, got %q", gotPassword)
+	}
+}
+
+func TestActualHTTPClientSendsEncryptionPasswordForPayees(t *testing.T) {
+	var gotPassword string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPassword = r.Header.Get("budget-encryption-password")
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[]}`))
+	}))
+	defer server.Close()
+	client := actualhttp.New(server.URL, "key", time.Second)
+	_, err := client.ListPayees(context.Background(), domain.Budget{SyncID: "budget", Password: "secret"})
+	if err != nil {
+		t.Fatalf("list payees: %v", err)
 	}
 	if gotPassword != "secret" {
 		t.Fatalf("expected encryption password header, got %q", gotPassword)
@@ -409,8 +498,10 @@ func TestServiceWholeFlowHandlesNestedSubtransactions(t *testing.T) {
 			_, _ = w.Write([]byte(`{"data":[{"id":"source-account","name":"Source","closed":false}]}`))
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/budgets/target-budget/accounts"):
 			_, _ = w.Write([]byte(`{"data":[{"id":"target-account","name":"Target","closed":false}]}`))
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/budgets/source-budget/payees"):
+			_, _ = w.Write([]byte(`{"data":[{"id":"source-payee","name":"Coffee Shop"}]}`))
 		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/budgets/source-budget/accounts/source-account/transactions"):
-			_, _ = w.Write([]byte(`{"data":[{"id":"parent","account":"source-account","category":"other","date":"` + now + `","amount":100,"notes":"parent-notes","subtransactions":[{"id":"child","account":"source-account","category":"source-category","date":"` + now + `","amount":40,"notes":"child-notes"}]}]}`))
+			_, _ = w.Write([]byte(`{"data":[{"id":"parent","account":"source-account","category":"other","date":"` + now + `","amount":100,"notes":"parent-notes","subtransactions":[{"id":"child","account":"source-account","category":"source-category","date":"` + now + `","amount":40,"notes":"child-notes","payee":"source-payee"}]}]}`))
 		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/budgets/target-budget/accounts/target-account/transactions"):
 			_, _ = w.Write([]byte(`{"data":[]}`))
 		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/budgets/target-budget/accounts/target-account/transactions"):
@@ -420,6 +511,12 @@ func TestServiceWholeFlowHandlesNestedSubtransactions(t *testing.T) {
 			}
 			if request["transaction"]["notes"] != "parent-notes" {
 				t.Fatalf("expected inherited parent notes, got %+v", request)
+			}
+			if request["transaction"]["payee_name"] != "Coffee Shop" {
+				t.Fatalf("expected resolved payee_name, got %+v", request)
+			}
+			if _, exists := request["transaction"]["payee"]; exists {
+				t.Fatalf("expected create payload to omit payee id, got %+v", request)
 			}
 			_, _ = w.Write([]byte(`{"message":"ok"}`))
 		default:

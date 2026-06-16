@@ -38,6 +38,23 @@ func TestListTransactionsDecodesNestedSubtransactions(t *testing.T) {
 	}
 }
 
+func TestListPayeesDecodesIDsAndNames(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"payee-1","name":"Coffee Shop"}]}`))
+	}))
+	defer server.Close()
+
+	client := New(server.URL, "key", time.Second)
+	payees, err := client.ListPayees(context.Background(), domain.Budget{SyncID: "budget"})
+	if err != nil {
+		t.Fatalf("list payees failed: %v", err)
+	}
+	if len(payees) != 1 || payees[0].ID != "payee-1" || payees[0].Name != "Coffee Shop" {
+		t.Fatalf("unexpected payees: %+v", payees)
+	}
+}
+
 func TestToDomainTransactionChildUsesParentFallbacks(t *testing.T) {
 	parent := domain.Transaction{ID: "parent", AccountID: "acct", Date: "2026-06-01"}
 	child := toDomainTransaction(transactionDTO{ID: "child", Amount: 50}, &parent)
@@ -52,15 +69,18 @@ func TestToDomainTransactionChildUsesParentFallbacks(t *testing.T) {
 	}
 }
 
-func TestFromDomainTransactionStaysFlat(t *testing.T) {
+func TestCreateTransactionDTOFromDomainStaysFlat(t *testing.T) {
 	parent := domain.Transaction{ID: "parent", Notes: "parent-notes"}
-	transaction := domain.Transaction{ID: "child", AccountID: "acct", Date: "2026-06-01", Parent: &parent}
-	payload := fromDomainTransaction(transaction)
+	transaction := domain.Transaction{ID: "child", AccountID: "acct", Date: "2026-06-01", Parent: &parent, PayeeName: "Coffee Shop"}
+	payload := createTransactionDTOFromDomain(transaction)
 	if len(payload.Subtransactions) != 0 {
 		t.Fatalf("expected flat payload, got %+v", payload.Subtransactions)
 	}
 	if payload.ParentID != "" || payload.IsChild || payload.IsParent {
 		t.Fatalf("expected no relationship fields in payload, got %+v", payload)
+	}
+	if payload.PayeeName != "Coffee Shop" || payload.Payee != "" {
+		t.Fatalf("expected create payload payee_name only, got %+v", payload)
 	}
 }
 
@@ -82,7 +102,7 @@ func TestCreateAndUpdatePayloadsDoNotContainNestedSubtransactions(t *testing.T) 
 	client := New(server.URL, "key", time.Second)
 	budget := domain.Budget{SyncID: "budget"}
 	parent := domain.Transaction{ID: "parent", Notes: "parent-notes"}
-	transaction := domain.Transaction{ID: "child", AccountID: "acct", Date: "2026-06-01", Parent: &parent}
+	transaction := domain.Transaction{ID: "child", AccountID: "acct", Date: "2026-06-01", Parent: &parent, PayeeID: "target-payee", PayeeName: "Coffee Shop"}
 
 	if err := client.CreateTransaction(context.Background(), budget, "acct", transaction); err != nil {
 		t.Fatalf("create failed: %v", err)
@@ -101,5 +121,11 @@ func TestCreateAndUpdatePayloadsDoNotContainNestedSubtransactions(t *testing.T) 
 		if err := json.NewDecoder(bytes.NewBufferString(body)).Decode(&request); err != nil {
 			t.Fatalf("decode request body: %v", err)
 		}
+	}
+	if !strings.Contains(bodies[0], `"payee_name":"Coffee Shop"`) || strings.Contains(bodies[0], `"payee":"`) {
+		t.Fatalf("expected create payload to use payee_name only, got %s", bodies[0])
+	}
+	if strings.Contains(bodies[1], `"payee_name":`) || !strings.Contains(bodies[1], `"payee":"target-payee"`) {
+		t.Fatalf("expected update payload to use payee only, got %s", bodies[1])
 	}
 }

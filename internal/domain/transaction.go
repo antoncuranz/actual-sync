@@ -7,6 +7,7 @@ type Transaction struct {
 	Date            string
 	Amount          int64
 	PayeeID         string
+	PayeeName       string
 	ImportedPayee   string
 	Notes           string
 	ImportedID      string
@@ -22,7 +23,6 @@ func (t Transaction) EqualCore(other Transaction) bool {
 		t.CategoryID == other.CategoryID &&
 		t.Date == other.Date &&
 		t.Amount == other.Amount &&
-		t.PayeeID == other.PayeeID &&
 		t.ImportedPayee == other.ImportedPayee &&
 		t.Notes == other.Notes &&
 		t.ImportedID == other.ImportedID &&

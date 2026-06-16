@@ -19,6 +19,11 @@ type categoryDTO struct {
 	Name string `json:"name"`
 }
 
+type payeeDTO struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
 type transactionDTO struct {
 	ID                  string           `json:"id,omitempty"`
 	Account             string           `json:"account"`
@@ -26,6 +31,7 @@ type transactionDTO struct {
 	Date                string           `json:"date"`
 	Amount              int64            `json:"amount,omitempty"`
 	Payee               string           `json:"payee,omitempty"`
+	PayeeName           string           `json:"payee_name,omitempty"`
 	ImportedPayee       string           `json:"imported_payee,omitempty"`
 	Notes               string           `json:"notes,omitempty"`
 	ImportedID          string           `json:"imported_id,omitempty"`

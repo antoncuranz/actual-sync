@@ -25,6 +25,7 @@ func diffTransactions(desired []domain.Transaction, actual []domain.Transaction)
 			continue
 		}
 		if !desiredItem.EqualCore(actualItem) {
+			desiredItem.PayeeID = actualItem.PayeeID
 			result.ToUpdate = append(result.ToUpdate, desiredItem)
 		}
 	}

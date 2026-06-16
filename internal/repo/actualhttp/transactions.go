@@ -22,11 +22,11 @@ func (c *Client) ListTransactions(ctx context.Context, budget domain.Budget, acc
 }
 
 func (c *Client) CreateTransaction(ctx context.Context, budget domain.Budget, accountID string, transaction domain.Transaction) error {
-	return c.request(ctx, "POST", budget.Password, path.Join("budgets", budget.SyncID, "accounts", accountID, "transactions"), url.Values{}, createTransactionRequest{Transaction: fromDomainTransaction(transaction)}, nil)
+	return c.request(ctx, "POST", budget.Password, path.Join("budgets", budget.SyncID, "accounts", accountID, "transactions"), url.Values{}, createTransactionRequest{Transaction: createTransactionDTOFromDomain(transaction)}, nil)
 }
 
 func (c *Client) UpdateTransaction(ctx context.Context, budget domain.Budget, transactionID string, transaction domain.Transaction) error {
-	return c.request(ctx, "PATCH", budget.Password, path.Join("budgets", budget.SyncID, "transactions", transactionID), url.Values{}, updateTransactionRequest{Transaction: fromDomainTransaction(transaction)}, nil)
+	return c.request(ctx, "PATCH", budget.Password, path.Join("budgets", budget.SyncID, "transactions", transactionID), url.Values{}, updateTransactionRequest{Transaction: updateTransactionDTOFromDomain(transaction)}, nil)
 }
 
 func (c *Client) DeleteTransaction(ctx context.Context, budget domain.Budget, transactionID string) error {
@@ -69,7 +69,23 @@ func toDomainTransaction(item transactionDTO, parent *domain.Transaction) domain
 	return transaction
 }
 
-func fromDomainTransaction(item domain.Transaction) transactionDTO {
+func createTransactionDTOFromDomain(item domain.Transaction) transactionDTO {
+	return transactionDTO{
+		ID:            item.ID,
+		Account:       item.AccountID,
+		Category:      item.CategoryID,
+		Date:          item.Date,
+		Amount:        item.Amount,
+		PayeeName:     item.PayeeName,
+		ImportedPayee: item.ImportedPayee,
+		Notes:         item.Notes,
+		ImportedID:    item.ImportedID,
+		TransferID:    item.TransferID,
+		Cleared:       item.Cleared,
+	}
+}
+
+func updateTransactionDTOFromDomain(item domain.Transaction) transactionDTO {
 	return transactionDTO{
 		ID:            item.ID,
 		Account:       item.AccountID,

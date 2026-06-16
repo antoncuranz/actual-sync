@@ -64,6 +64,7 @@ curl -X POST http://localhost:8080/api/v1/sync
 - Run the service behind a cluster-internal Service.
 - Trigger it from a CronJob or another internal workload.
 - Keep the target account dedicated to synchronized transactions.
+- Newly created target transactions match or create payees by source payee name when the source payee ID can be resolved.
 - Helm/chart work is out of scope.
 - Encrypted budgets are supported by setting per-budget passwords in `SYNC_RULES_JSON`.
 

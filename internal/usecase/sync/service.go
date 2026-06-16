@@ -99,7 +99,12 @@ func (s *Service) prepareRuleSync(ctx context.Context, rule domain.SyncRule, win
 		return item, err
 	}
 	item.source = s.filterSourceTransactions(sourceTransactions, rule.SourceCategoryID, windowStart)
-	item.desired, err = s.buildDesiredTransactions(item.source, rule.TargetAccountID, rule.Key(), seenTransactionIDs)
+	sourcePayees, err := s.repo.ListPayees(ctx, sourceBudget)
+	if err != nil {
+		item.result = failedRuleResult(item.result, err)
+		return item, err
+	}
+	item.desired, err = s.buildDesiredTransactions(item.source, rule.TargetAccountID, rule.Key(), payeeNamesByID(sourcePayees), seenTransactionIDs)
 	if err != nil {
 		item.result = failedRuleResult(item.result, err)
 		return item, err
@@ -115,14 +120,14 @@ func (s *Service) prepareRuleSync(ctx context.Context, rule domain.SyncRule, win
 	return item, nil
 }
 
-func (s *Service) buildDesiredTransactions(source []domain.Transaction, targetAccountID, ruleKey string, seenTransactionIDs map[string]string) ([]domain.Transaction, error) {
+func (s *Service) buildDesiredTransactions(source []domain.Transaction, targetAccountID, ruleKey string, payeeNames map[string]string, seenTransactionIDs map[string]string) ([]domain.Transaction, error) {
 	desired := make([]domain.Transaction, 0, len(source))
 	for _, transaction := range source {
 		if owner, exists := seenTransactionIDs[transaction.ID]; exists {
 			return nil, fmt.Errorf("source transaction id collision for %s between %s and %s", transaction.ID, owner, ruleKey)
 		}
 		seenTransactionIDs[transaction.ID] = ruleKey
-		desired = append(desired, transformTransaction(transaction, targetAccountID))
+		desired = append(desired, transformTransaction(transaction, targetAccountID, payeeNames[transaction.PayeeID]))
 	}
 	return desired, nil
 }
@@ -236,20 +241,28 @@ func (s *Service) filterSourceTransactions(transactions []domain.Transaction, ca
 	return filtered
 }
 
-func transformTransaction(source domain.Transaction, targetAccountID string) domain.Transaction {
+func transformTransaction(source domain.Transaction, targetAccountID, payeeName string) domain.Transaction {
 	return domain.Transaction{
 		ID:            source.ID,
 		AccountID:     targetAccountID,
 		CategoryID:    "",
 		Date:          source.Date,
 		Amount:        source.Amount,
-		PayeeID:       source.PayeeID,
+		PayeeName:     payeeName,
 		ImportedPayee: source.ImportedPayee,
 		Notes:         exportedNotesForTransaction(source),
 		ImportedID:    source.ImportedID,
 		TransferID:    source.TransferID,
 		Cleared:       source.Cleared,
 	}
+}
+
+func payeeNamesByID(payees []domain.Payee) map[string]string {
+	lookup := make(map[string]string, len(payees))
+	for _, payee := range payees {
+		lookup[payee.ID] = payee.Name
+	}
+	return lookup
 }
 
 func exportedNotesForTransaction(transaction domain.Transaction) string {
