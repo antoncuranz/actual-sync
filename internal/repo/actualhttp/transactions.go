@@ -18,11 +18,7 @@ func (c *Client) ListTransactions(ctx context.Context, budget domain.Budget, acc
 	if err := c.request(ctx, "GET", budget.Password, path.Join("budgets", budget.SyncID, "accounts", accountID, "transactions"), query, nil, &response); err != nil {
 		return nil, err
 	}
-	transactions := make([]domain.Transaction, 0, len(response.Data))
-	for _, item := range response.Data {
-		transactions = append(transactions, toDomainTransaction(item))
-	}
-	return transactions, nil
+	return flattenTransactions(response.Data), nil
 }
 
 func (c *Client) CreateTransaction(ctx context.Context, budget domain.Budget, accountID string, transaction domain.Transaction) error {
@@ -37,12 +33,29 @@ func (c *Client) DeleteTransaction(ctx context.Context, budget domain.Budget, tr
 	return c.request(ctx, "DELETE", budget.Password, path.Join("budgets", budget.SyncID, "transactions", transactionID), url.Values{}, nil, nil)
 }
 
-func toDomainTransaction(item transactionDTO) domain.Transaction {
-	return domain.Transaction{
+func flattenTransactions(items []transactionDTO) []domain.Transaction {
+	transactions := make([]domain.Transaction, 0, len(items))
+	for _, item := range items {
+		transactions = appendFlattenedTransactions(transactions, item, nil)
+	}
+	return transactions
+}
+
+func appendFlattenedTransactions(transactions []domain.Transaction, item transactionDTO, parent *domain.Transaction) []domain.Transaction {
+	current := toDomainTransaction(item, parent)
+	transactions = append(transactions, current)
+	for _, child := range item.Subtransactions {
+		transactions = appendFlattenedTransactions(transactions, child, &current)
+	}
+	return transactions
+}
+
+func toDomainTransaction(item transactionDTO, parent *domain.Transaction) domain.Transaction {
+	transaction := domain.Transaction{
 		ID:              item.ID,
-		AccountID:       item.Account,
+		AccountID:       firstNonEmpty(item.Account, parentAccountID(parent)),
 		CategoryID:      item.Category,
-		Date:            item.Date,
+		Date:            firstNonEmpty(item.Date, parentDate(parent)),
 		Amount:          item.Amount,
 		PayeeID:         item.Payee,
 		ImportedPayee:   item.ImportedPayee,
@@ -51,7 +64,9 @@ func toDomainTransaction(item transactionDTO) domain.Transaction {
 		TransferID:      item.TransferID,
 		Cleared:         item.Cleared,
 		StartingBalance: item.StartingBalanceFlag,
+		Parent:          parent,
 	}
+	return transaction
 }
 
 func fromDomainTransaction(item domain.Transaction) transactionDTO {
@@ -68,4 +83,25 @@ func fromDomainTransaction(item domain.Transaction) transactionDTO {
 		TransferID:    item.TransferID,
 		Cleared:       item.Cleared,
 	}
+}
+
+func parentAccountID(parent *domain.Transaction) string {
+	if parent == nil {
+		return ""
+	}
+	return parent.AccountID
+}
+
+func parentDate(parent *domain.Transaction) string {
+	if parent == nil {
+		return ""
+	}
+	return parent.Date
+}
+
+func firstNonEmpty(value, fallback string) string {
+	if value != "" {
+		return value
+	}
+	return fallback
 }

@@ -98,6 +98,42 @@ func TestTransformTransactionDropsCategory(t *testing.T) {
 	}
 }
 
+func TestTransformTransactionUsesParentNotesForChild(t *testing.T) {
+	parent := domain.Transaction{ID: "parent", Notes: "parent-notes"}
+	child := domain.Transaction{ID: "child", AccountID: "source", CategoryID: "cat", Date: "2026-06-01", Amount: 25, Notes: "child-notes", Parent: &parent}
+	result := transformTransaction(child, "target")
+	if result.Notes != "parent-notes" {
+		t.Fatalf("expected parent notes, got %q", result.Notes)
+	}
+}
+
+func TestTransformTransactionUsesOwnNotesForParent(t *testing.T) {
+	transaction := domain.Transaction{ID: "tx1", AccountID: "source", CategoryID: "cat", Date: "2026-06-01", Amount: 25, Notes: "own-notes"}
+	result := transformTransaction(transaction, "target")
+	if result.Notes != "own-notes" {
+		t.Fatalf("expected own notes, got %q", result.Notes)
+	}
+}
+
+func TestEqualCoreIgnoresParentRelationship(t *testing.T) {
+	parent := domain.Transaction{ID: "parent", Notes: "parent-notes"}
+	left := domain.Transaction{ID: "tx", AccountID: "acct", Date: "2026-06-01", Amount: 25, Notes: "notes", Parent: &parent}
+	right := domain.Transaction{ID: "tx", AccountID: "acct", Date: "2026-06-01", Amount: 25, Notes: "notes"}
+	if !left.EqualCore(right) {
+		t.Fatalf("expected EqualCore to ignore parent relationship")
+	}
+}
+
+func TestFilterSourceTransactionsStartingBalanceIsPerRow(t *testing.T) {
+	service := NewService(&stubRepo{}, Config{LookbackDays: 30, Log: zerolog.Nop()})
+	parent := domain.Transaction{ID: "parent", CategoryID: "cat", Date: "2026-06-01", StartingBalance: true}
+	child := domain.Transaction{ID: "child", CategoryID: "cat", Date: "2026-06-01", Parent: &parent}
+	filtered := service.filterSourceTransactions([]domain.Transaction{parent, child}, "cat", "2026-05-01")
+	if len(filtered) != 1 || filtered[0].ID != "child" {
+		t.Fatalf("expected only child row, got %+v", filtered)
+	}
+}
+
 func TestServiceSyncAllCreateUpdateDelete(t *testing.T) {
 	now := time.Now().UTC().Format("2006-01-02")
 	repo := &stubRepo{
@@ -126,6 +162,53 @@ func TestServiceSyncAllCreateUpdateDelete(t *testing.T) {
 	}
 	if len(repo.created) != 1 || repo.created[0].CategoryID != "" {
 		t.Fatalf("expected category-less create, got %+v", repo.created)
+	}
+}
+
+func TestServiceExportsOnlyMatchingChildTransactions(t *testing.T) {
+	now := time.Now().UTC().Format("2006-01-02")
+	parent := domain.Transaction{ID: "parent", AccountID: "source-account", CategoryID: "other", Date: now, Notes: "parent-notes"}
+	child := domain.Transaction{ID: "child", AccountID: "source-account", CategoryID: "source-category", Date: now, Notes: "child-notes", Parent: &parent}
+	repo := &stubRepo{
+		accounts:   []domain.Account{{ID: "source-account"}, {ID: "target-account"}},
+		categories: []domain.Category{{ID: "source-category"}},
+		sourceByBudget: map[string][]domain.Transaction{
+			"source-budget": {parent, child},
+		},
+		targetByBudget: map[string][]domain.Transaction{"target-budget": {}},
+	}
+	service := NewService(repo, Config{LookbackDays: 30, Rules: []RuleConfig{{SourceBudgetSyncID: "source-budget", SourceCategoryID: "source-category", TargetBudgetSyncID: "target-budget", TargetAccountID: "target-account"}}, Log: zerolog.Nop()})
+	result, err := service.SyncAll(context.Background())
+	if err != nil {
+		t.Fatalf("expected success, got error %v", err)
+	}
+	if result.Created != 1 || len(repo.created) != 1 || repo.created[0].ID != "child" {
+		t.Fatalf("expected only matching child export, got result=%+v created=%+v", result, repo.created)
+	}
+	if repo.created[0].Notes != "parent-notes" {
+		t.Fatalf("expected inherited parent notes, got %+v", repo.created[0])
+	}
+}
+
+func TestServiceDoesNotExportNonMatchingChildrenWhenParentMatches(t *testing.T) {
+	now := time.Now().UTC().Format("2006-01-02")
+	parent := domain.Transaction{ID: "parent", AccountID: "source-account", CategoryID: "source-category", Date: now, Notes: "parent-notes"}
+	child := domain.Transaction{ID: "child", AccountID: "source-account", CategoryID: "other", Date: now, Notes: "child-notes", Parent: &parent}
+	repo := &stubRepo{
+		accounts:   []domain.Account{{ID: "source-account"}, {ID: "target-account"}},
+		categories: []domain.Category{{ID: "source-category"}},
+		sourceByBudget: map[string][]domain.Transaction{
+			"source-budget": {parent, child},
+		},
+		targetByBudget: map[string][]domain.Transaction{"target-budget": {}},
+	}
+	service := NewService(repo, Config{LookbackDays: 30, Rules: []RuleConfig{{SourceBudgetSyncID: "source-budget", SourceCategoryID: "source-category", TargetBudgetSyncID: "target-budget", TargetAccountID: "target-account"}}, Log: zerolog.Nop()})
+	result, err := service.SyncAll(context.Background())
+	if err != nil {
+		t.Fatalf("expected success, got error %v", err)
+	}
+	if result.Created != 1 || len(repo.created) != 1 || repo.created[0].ID != "parent" {
+		t.Fatalf("expected only parent export, got result=%+v created=%+v", result, repo.created)
 	}
 }
 
@@ -168,6 +251,28 @@ func TestServiceCollisionFails(t *testing.T) {
 	}
 }
 
+func TestServiceCollisionFailsForFlattenedChildTransactions(t *testing.T) {
+	now := time.Now().UTC().Format("2006-01-02")
+	parent1 := domain.Transaction{ID: "parent-1", AccountID: "source-account-1", CategoryID: "other", Date: now}
+	child1 := domain.Transaction{ID: "same-child", AccountID: "source-account-1", CategoryID: "source-category", Date: now, Parent: &parent1}
+	parent2 := domain.Transaction{ID: "parent-2", AccountID: "source-account-2", CategoryID: "other", Date: now}
+	child2 := domain.Transaction{ID: "same-child", AccountID: "source-account-2", CategoryID: "source-category", Date: now, Parent: &parent2}
+	repo := &stubRepo{
+		accounts:   []domain.Account{{ID: "source-account-1"}, {ID: "source-account-2"}, {ID: "target-account"}},
+		categories: []domain.Category{{ID: "source-category"}},
+		sourceByBudget: map[string][]domain.Transaction{
+			"source-budget-1": {parent1, child1},
+			"source-budget-2": {parent2, child2},
+		},
+		targetByBudget: map[string][]domain.Transaction{"target-budget": {}},
+	}
+	service := NewService(repo, Config{LookbackDays: 30, Rules: []RuleConfig{{SourceBudgetSyncID: "source-budget-1", SourceCategoryID: "source-category", TargetBudgetSyncID: "target-budget", TargetAccountID: "target-account"}, {SourceBudgetSyncID: "source-budget-2", SourceCategoryID: "source-category", TargetBudgetSyncID: "target-budget", TargetAccountID: "target-account"}}, Log: zerolog.Nop()})
+	result, err := service.SyncAll(context.Background())
+	if err == nil || result.Status != "failed" || !strings.Contains(err.Error(), "same-child") {
+		t.Fatalf("expected flattened child collision, got result=%+v err=%v", result, err)
+	}
+}
+
 func TestPatchInsteadOfDeleteCreate(t *testing.T) {
 	desired := []domain.Transaction{{ID: "same", AccountID: "target", Date: "2026-06-01", Amount: 99}}
 	actual := []domain.Transaction{{ID: "same", AccountID: "target", Date: "2026-06-01", Amount: 10}}
@@ -206,8 +311,8 @@ func TestSyncFailureCounts(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected failure")
 	}
-	if result.FailedRules != 1 {
-		t.Fatalf("expected one failed rule, got %+v", result)
+	if result.FailedRules != 1 || len(result.Results) != 1 || result.Results[0].Status != "failed" {
+		t.Fatalf("expected one failed rule result, got %+v", result)
 	}
 }
 
@@ -290,5 +395,46 @@ func TestResponseBodyShape(t *testing.T) {
 	}
 	if !strings.Contains(string(body), `"ruleKey":"rule"`) {
 		t.Fatalf("unexpected json: %s", body)
+	}
+}
+
+func TestServiceWholeFlowHandlesNestedSubtransactions(t *testing.T) {
+	now := time.Now().UTC().Format("2006-01-02")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/budgets/source-budget/categories"):
+			_, _ = w.Write([]byte(`{"data":[{"id":"source-category","name":"Source"}]}`))
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/budgets/source-budget/accounts"):
+			_, _ = w.Write([]byte(`{"data":[{"id":"source-account","name":"Source","closed":false}]}`))
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/budgets/target-budget/accounts"):
+			_, _ = w.Write([]byte(`{"data":[{"id":"target-account","name":"Target","closed":false}]}`))
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/budgets/source-budget/accounts/source-account/transactions"):
+			_, _ = w.Write([]byte(`{"data":[{"id":"parent","account":"source-account","category":"other","date":"` + now + `","amount":100,"notes":"parent-notes","subtransactions":[{"id":"child","account":"source-account","category":"source-category","date":"` + now + `","amount":40,"notes":"child-notes"}]}]}`))
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/budgets/target-budget/accounts/target-account/transactions"):
+			_, _ = w.Write([]byte(`{"data":[]}`))
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/budgets/target-budget/accounts/target-account/transactions"):
+			var request map[string]map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				t.Fatalf("decode create request: %v", err)
+			}
+			if request["transaction"]["notes"] != "parent-notes" {
+				t.Fatalf("expected inherited parent notes, got %+v", request)
+			}
+			_, _ = w.Write([]byte(`{"message":"ok"}`))
+		default:
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	repo := actualhttp.New(server.URL, "key", time.Second)
+	service := NewService(repo, Config{LookbackDays: 30, Rules: []RuleConfig{{SourceBudgetSyncID: "source-budget", SourceCategoryID: "source-category", TargetBudgetSyncID: "target-budget", TargetAccountID: "target-account"}}, Log: zerolog.Nop()})
+	result, err := service.SyncAll(context.Background())
+	if err != nil {
+		t.Fatalf("expected success, got %v with result %+v", err, result)
+	}
+	if result.Status != "ok" || result.Created != 1 {
+		t.Fatalf("unexpected result: %+v", result)
 	}
 }

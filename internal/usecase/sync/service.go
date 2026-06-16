@@ -28,6 +28,14 @@ type Service struct {
 	log          zerolog.Logger
 }
 
+type preparedRule struct {
+	rule    domain.SyncRule
+	source  []domain.Transaction
+	target  []domain.Transaction
+	desired []domain.Transaction
+	result  domain.SyncRuleResult
+}
+
 func NewService(repository repo.ActualRepository, cfg Config) *Service {
 	rules := make([]domain.SyncRule, 0, len(cfg.Rules))
 	for _, rule := range cfg.Rules {
@@ -43,117 +51,119 @@ func (s *Service) SyncAll(ctx context.Context) (domain.SyncRunResult, error) {
 		result.FailedRules = len(s.rules)
 		return result, err
 	}
-	windowStart := time.Now().UTC().AddDate(0, 0, -s.lookbackDays).Format("2006-01-02")
-	windowEnd := time.Now().UTC().Format("2006-01-02")
-	type preparedRule struct {
-		rule    domain.SyncRule
-		source  []domain.Transaction
-		target  []domain.Transaction
-		desired []domain.Transaction
-		result  domain.SyncRuleResult
-	}
+
+	windowStart, windowEnd := syncWindow(s.lookbackDays)
 	prepared := make([]preparedRule, 0, len(s.rules))
 	seenTransactionIDs := map[string]string{}
+
 	for _, rule := range s.rules {
-		ruleResult := domain.SyncRuleResult{RuleKey: rule.Key(), Status: "ok"}
 		s.log.Info().Str("rule", rule.Key()).Msg("sync rule started")
-		sourceBudget := domain.Budget{SyncID: rule.SourceBudgetSyncID, Password: rule.SourceBudgetPassword}
-		targetBudget := domain.Budget{SyncID: rule.TargetBudgetSyncID, Password: rule.TargetBudgetPassword}
-		if err := s.ensureCategoryExists(ctx, sourceBudget, rule.SourceCategoryID); err != nil {
-			ruleResult.Status = "failed"
-			ruleResult.Error = err.Error()
-			result.Status = "failed"
-			result.FailedRules++
-			result.Results = append(result.Results, ruleResult)
-			return result, err
-		}
-		if err := s.ensureAccountExists(ctx, targetBudget, rule.TargetAccountID); err != nil {
-			ruleResult.Status = "failed"
-			ruleResult.Error = err.Error()
-			result.Status = "failed"
-			result.FailedRules++
-			result.Results = append(result.Results, ruleResult)
-			return result, err
-		}
-		sourceTransactions, err := s.listBudgetTransactions(ctx, sourceBudget, windowStart, windowEnd)
+		item, err := s.prepareRuleSync(ctx, rule, windowStart, windowEnd, seenTransactionIDs)
 		if err != nil {
-			ruleResult.Status = "failed"
-			ruleResult.Error = err.Error()
-			result.Status = "failed"
-			result.FailedRules++
-			result.Results = append(result.Results, ruleResult)
-			return result, err
+			return s.failRun(result, item.result, err)
 		}
-		filteredSource := s.filterSourceTransactions(sourceTransactions, rule.SourceCategoryID, windowStart)
-		desired := make([]domain.Transaction, 0, len(filteredSource))
-		for _, transaction := range filteredSource {
-			if owner, exists := seenTransactionIDs[transaction.ID]; exists {
-				err = fmt.Errorf("source transaction id collision for %s between %s and %s", transaction.ID, owner, rule.Key())
-				ruleResult.Status = "failed"
-				ruleResult.Error = err.Error()
-				result.Status = "failed"
-				result.FailedRules++
-				result.Results = append(result.Results, ruleResult)
-				return result, err
-			}
-			seenTransactionIDs[transaction.ID] = rule.Key()
-			desired = append(desired, transformTransaction(transaction, rule.TargetAccountID))
-		}
-		targetTransactions, err := s.repo.ListTransactions(ctx, targetBudget, rule.TargetAccountID, windowStart, windowEnd)
-		if err != nil {
-			ruleResult.Status = "failed"
-			ruleResult.Error = err.Error()
-			result.Status = "failed"
-			result.FailedRules++
-			result.Results = append(result.Results, ruleResult)
-			return result, err
-		}
-		ruleResult.SourceCount = len(filteredSource)
-		ruleResult.TargetCount = len(targetTransactions)
-		prepared = append(prepared, preparedRule{rule: rule, source: filteredSource, target: targetTransactions, desired: desired, result: ruleResult})
+		prepared = append(prepared, item)
 	}
+
 	for _, item := range prepared {
-		targetBudget := domain.Budget{SyncID: item.rule.TargetBudgetSyncID, Password: item.rule.TargetBudgetPassword}
-		diff := diffTransactions(item.desired, item.target)
-		for _, transaction := range diff.ToCreate {
-			if err := s.repo.CreateTransaction(ctx, targetBudget, item.rule.TargetAccountID, transaction); err != nil {
-				item.result.Status = "failed"
-				item.result.Error = err.Error()
-				result.Status = "failed"
-				result.FailedRules++
-				result.Results = append(result.Results, item.result)
-				return result, err
-			}
+		updatedResult, err := s.applyRuleDiff(ctx, item)
+		if err != nil {
+			return s.failRun(result, updatedResult, err)
 		}
-		for _, transaction := range diff.ToUpdate {
-			if err := s.repo.UpdateTransaction(ctx, targetBudget, transaction.ID, transaction); err != nil {
-				item.result.Status = "failed"
-				item.result.Error = err.Error()
-				result.Status = "failed"
-				result.FailedRules++
-				result.Results = append(result.Results, item.result)
-				return result, err
-			}
-		}
-		for _, transaction := range diff.ToDelete {
-			if err := s.repo.DeleteTransaction(ctx, targetBudget, transaction.ID); err != nil {
-				item.result.Status = "failed"
-				item.result.Error = err.Error()
-				result.Status = "failed"
-				result.FailedRules++
-				result.Results = append(result.Results, item.result)
-				return result, err
-			}
-		}
-		item.result.Created = len(diff.ToCreate)
-		item.result.Updated = len(diff.ToUpdate)
-		item.result.Deleted = len(diff.ToDelete)
-		result.Created += item.result.Created
-		result.Updated += item.result.Updated
-		result.Deleted += item.result.Deleted
-		result.Results = append(result.Results, item.result)
+		result.Created += updatedResult.Created
+		result.Updated += updatedResult.Updated
+		result.Deleted += updatedResult.Deleted
+		result.Results = append(result.Results, updatedResult)
 	}
+
 	return result, nil
+}
+
+func (s *Service) prepareRuleSync(ctx context.Context, rule domain.SyncRule, windowStart, windowEnd string, seenTransactionIDs map[string]string) (preparedRule, error) {
+	item := preparedRule{rule: rule, result: domain.SyncRuleResult{RuleKey: rule.Key(), Status: "ok"}}
+	sourceBudget := domain.Budget{SyncID: rule.SourceBudgetSyncID, Password: rule.SourceBudgetPassword}
+	targetBudget := domain.Budget{SyncID: rule.TargetBudgetSyncID, Password: rule.TargetBudgetPassword}
+
+	if err := s.ensureCategoryExists(ctx, sourceBudget, rule.SourceCategoryID); err != nil {
+		item.result = failedRuleResult(item.result, err)
+		return item, err
+	}
+	if err := s.ensureAccountExists(ctx, targetBudget, rule.TargetAccountID); err != nil {
+		item.result = failedRuleResult(item.result, err)
+		return item, err
+	}
+
+	sourceTransactions, err := s.listBudgetTransactions(ctx, sourceBudget, windowStart, windowEnd)
+	if err != nil {
+		item.result = failedRuleResult(item.result, err)
+		return item, err
+	}
+	item.source = s.filterSourceTransactions(sourceTransactions, rule.SourceCategoryID, windowStart)
+	item.desired, err = s.buildDesiredTransactions(item.source, rule.TargetAccountID, rule.Key(), seenTransactionIDs)
+	if err != nil {
+		item.result = failedRuleResult(item.result, err)
+		return item, err
+	}
+
+	item.target, err = s.repo.ListTransactions(ctx, targetBudget, rule.TargetAccountID, windowStart, windowEnd)
+	if err != nil {
+		item.result = failedRuleResult(item.result, err)
+		return item, err
+	}
+	item.result.SourceCount = len(item.source)
+	item.result.TargetCount = len(item.target)
+	return item, nil
+}
+
+func (s *Service) buildDesiredTransactions(source []domain.Transaction, targetAccountID, ruleKey string, seenTransactionIDs map[string]string) ([]domain.Transaction, error) {
+	desired := make([]domain.Transaction, 0, len(source))
+	for _, transaction := range source {
+		if owner, exists := seenTransactionIDs[transaction.ID]; exists {
+			return nil, fmt.Errorf("source transaction id collision for %s between %s and %s", transaction.ID, owner, ruleKey)
+		}
+		seenTransactionIDs[transaction.ID] = ruleKey
+		desired = append(desired, transformTransaction(transaction, targetAccountID))
+	}
+	return desired, nil
+}
+
+func (s *Service) applyRuleDiff(ctx context.Context, item preparedRule) (domain.SyncRuleResult, error) {
+	targetBudget := domain.Budget{SyncID: item.rule.TargetBudgetSyncID, Password: item.rule.TargetBudgetPassword}
+	diff := diffTransactions(item.desired, item.target)
+
+	for _, transaction := range diff.ToCreate {
+		if err := s.repo.CreateTransaction(ctx, targetBudget, item.rule.TargetAccountID, transaction); err != nil {
+			return failedRuleResult(item.result, err), err
+		}
+	}
+	for _, transaction := range diff.ToUpdate {
+		if err := s.repo.UpdateTransaction(ctx, targetBudget, transaction.ID, transaction); err != nil {
+			return failedRuleResult(item.result, err), err
+		}
+	}
+	for _, transaction := range diff.ToDelete {
+		if err := s.repo.DeleteTransaction(ctx, targetBudget, transaction.ID); err != nil {
+			return failedRuleResult(item.result, err), err
+		}
+	}
+
+	item.result.Created = len(diff.ToCreate)
+	item.result.Updated = len(diff.ToUpdate)
+	item.result.Deleted = len(diff.ToDelete)
+	return item.result, nil
+}
+
+func (s *Service) failRun(result domain.SyncRunResult, ruleResult domain.SyncRuleResult, err error) (domain.SyncRunResult, error) {
+	result.Status = "failed"
+	result.FailedRules++
+	result.Results = append(result.Results, ruleResult)
+	return result, err
+}
+
+func failedRuleResult(ruleResult domain.SyncRuleResult, err error) domain.SyncRuleResult {
+	ruleResult.Status = "failed"
+	ruleResult.Error = err.Error()
+	return ruleResult
 }
 
 func (s *Service) validateRules() error {
@@ -235,9 +245,21 @@ func transformTransaction(source domain.Transaction, targetAccountID string) dom
 		Amount:        source.Amount,
 		PayeeID:       source.PayeeID,
 		ImportedPayee: source.ImportedPayee,
-		Notes:         source.Notes,
+		Notes:         exportedNotesForTransaction(source),
 		ImportedID:    source.ImportedID,
 		TransferID:    source.TransferID,
 		Cleared:       source.Cleared,
 	}
+}
+
+func exportedNotesForTransaction(transaction domain.Transaction) string {
+	if transaction.Parent != nil {
+		return transaction.Parent.Notes
+	}
+	return transaction.Notes
+}
+
+func syncWindow(lookbackDays int) (string, string) {
+	now := time.Now().UTC()
+	return now.AddDate(0, 0, -lookbackDays).Format("2006-01-02"), now.Format("2006-01-02")
 }

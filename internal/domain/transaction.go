@@ -13,6 +13,7 @@ type Transaction struct {
 	TransferID      string
 	Cleared         bool
 	StartingBalance bool
+	Parent          *Transaction
 }
 
 func (t Transaction) EqualCore(other Transaction) bool {

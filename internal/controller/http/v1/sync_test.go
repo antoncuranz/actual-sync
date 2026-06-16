@@ -46,3 +46,16 @@ func TestSyncRouteFailure(t *testing.T) {
 		t.Fatalf("expected 502, got %d", response.StatusCode)
 	}
 }
+
+func TestSyncRouteInternalError(t *testing.T) {
+	app := fiber.New()
+	NewSyncRoutes(app.Group("/api/v1"), stubSyncService{result: domain.SyncRunResult{Status: "ok"}, err: errors.New("boom")}, zerolog.Nop())
+	request := httptest.NewRequest("POST", "/api/v1/sync", nil)
+	response, err := app.Test(request)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	if response.StatusCode != fiber.StatusInternalServerError {
+		t.Fatalf("expected 500, got %d", response.StatusCode)
+	}
+}

@@ -20,19 +20,22 @@ type categoryDTO struct {
 }
 
 type transactionDTO struct {
-	ID                  string   `json:"id,omitempty"`
-	Account             string   `json:"account"`
-	Category            string   `json:"category,omitempty"`
-	Date                string   `json:"date"`
-	Amount              int64    `json:"amount,omitempty"`
-	Payee               string   `json:"payee,omitempty"`
-	ImportedPayee       string   `json:"imported_payee,omitempty"`
-	Notes               string   `json:"notes,omitempty"`
-	ImportedID          string   `json:"imported_id,omitempty"`
-	TransferID          string   `json:"transfer_id,omitempty"`
-	Cleared             bool     `json:"cleared,omitempty"`
-	StartingBalanceFlag bool     `json:"starting_balance_flag,omitempty"`
-	Subtransactions     []string `json:"subtransactions,omitempty"`
+	ID                  string           `json:"id,omitempty"`
+	Account             string           `json:"account"`
+	Category            string           `json:"category,omitempty"`
+	Date                string           `json:"date"`
+	Amount              int64            `json:"amount,omitempty"`
+	Payee               string           `json:"payee,omitempty"`
+	ImportedPayee       string           `json:"imported_payee,omitempty"`
+	Notes               string           `json:"notes,omitempty"`
+	ImportedID          string           `json:"imported_id,omitempty"`
+	TransferID          string           `json:"transfer_id,omitempty"`
+	Cleared             bool             `json:"cleared,omitempty"`
+	StartingBalanceFlag bool             `json:"starting_balance_flag,omitempty"`
+	IsParent            bool             `json:"is_parent,omitempty"`
+	IsChild             bool             `json:"is_child,omitempty"`
+	ParentID            string           `json:"parent_id,omitempty"`
+	Subtransactions     []transactionDTO `json:"subtransactions,omitempty"`
 }
 
 type createTransactionRequest struct {
