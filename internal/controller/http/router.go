@@ -16,5 +16,5 @@ func NewRouter(app *fiber.App, useCases usecase.UseCases, log zerolog.Logger) {
 	app.Use(middleware.Recovery(log))
 	app.Get("/healthz", func(c *fiber.Ctx) error { return c.SendStatus(http.StatusOK) })
 	api := app.Group("/api/v1")
-	v1.NewSyncRoutes(api, useCases.Sync)
+	v1.NewSyncRoutes(api, useCases.Sync, log)
 }

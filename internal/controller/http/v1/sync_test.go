@@ -9,6 +9,7 @@ import (
 	"actual-sync/internal/domain"
 
 	"github.com/gofiber/fiber/v2"
+	"github.com/rs/zerolog"
 )
 
 type stubSyncService struct {
@@ -22,7 +23,7 @@ func (s stubSyncService) SyncAll(context.Context) (domain.SyncRunResult, error) 
 
 func TestSyncRouteSuccess(t *testing.T) {
 	app := fiber.New()
-	NewSyncRoutes(app.Group("/api/v1"), stubSyncService{result: domain.SyncRunResult{Status: "ok"}})
+	NewSyncRoutes(app.Group("/api/v1"), stubSyncService{result: domain.SyncRunResult{Status: "ok"}}, zerolog.Nop())
 	request := httptest.NewRequest("POST", "/api/v1/sync", nil)
 	response, err := app.Test(request)
 	if err != nil {
@@ -35,7 +36,7 @@ func TestSyncRouteSuccess(t *testing.T) {
 
 func TestSyncRouteFailure(t *testing.T) {
 	app := fiber.New()
-	NewSyncRoutes(app.Group("/api/v1"), stubSyncService{result: domain.SyncRunResult{Status: "failed"}, err: errors.New("boom")})
+	NewSyncRoutes(app.Group("/api/v1"), stubSyncService{result: domain.SyncRunResult{Status: "failed"}, err: errors.New("boom")}, zerolog.Nop())
 	request := httptest.NewRequest("POST", "/api/v1/sync", nil)
 	response, err := app.Test(request)
 	if err != nil {
